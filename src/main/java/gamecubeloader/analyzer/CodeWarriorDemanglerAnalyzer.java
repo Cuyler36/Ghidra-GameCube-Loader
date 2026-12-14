@@ -4,14 +4,12 @@ import gamecubeloader.common.CodeWarriorDemangler;
 import ghidra.app.plugin.core.analysis.AbstractDemanglerAnalyzer;
 import ghidra.app.util.demangler.DemangledException;
 import ghidra.app.util.demangler.DemangledObject;
-import ghidra.app.util.demangler.DemanglerOptions;
 import ghidra.app.util.demangler.MangledContext;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.program.model.listing.Program;
 
-/***
- *
- * Demangler analyzer for CodeWarrior symbols.
+/**
+ * Applies CodeWarrior names and signatures using the inherited Ghidra 12 demangler.
  */
 public class CodeWarriorDemanglerAnalyzer extends AbstractDemanglerAnalyzer {
 
@@ -20,10 +18,10 @@ public class CodeWarriorDemanglerAnalyzer extends AbstractDemanglerAnalyzer {
         "After a function is created, this analyzer will attempt to demangle " +
             "the name and apply datatypes to parameters.";
 
-    private CodeWarriorDemangler demangler = new CodeWarriorDemangler();
-
+    /** Initializes the demangler used by the base analyzer to create each mangled context. */
     public CodeWarriorDemanglerAnalyzer() {
         super(NAME, DESCRIPTION);
+        this.demangler = new CodeWarriorDemangler();
         setDefaultEnablement(true);
     }
 
@@ -35,8 +33,7 @@ public class CodeWarriorDemanglerAnalyzer extends AbstractDemanglerAnalyzer {
     @Override
     protected DemangledObject doDemangle(MangledContext context, MessageLog log)
             throws DemangledException {
-        DemangledObject demangled = demangler.demangle(context);
-        return demangled;
+        return demangler.demangle(context);
     }
 
 }

@@ -488,15 +488,12 @@ public class SymbolLoader {
 				
 				// Now apply the demangled namespace if one exists.
 				if (demangledNameObject != null) {
-					var demangledNamespace = demangledNameObject.getNamespace();
-					
-					if (demangledNamespace != null && demangledNamespace != globalNamespace) {
-						var realNamespace = symbolTable.getNamespace(demangledNamespace.getName(), objectNamespace);
-						if (realNamespace == null) {
-							realNamespace = symbolTable.createNameSpace(objectNamespace, demangledNamespace.getName(), SourceType.IMPORTED);
-						}
-						
-						objectNamespace = realNamespace;
+					var scopes = new ArrayDeque<String>();
+					for (var scope = demangledNameObject.getNamespace(); scope != null; scope = scope.getNamespace()) {
+						scopes.addFirst(scope.getName());
+					}
+					for (String scope : scopes) {
+						objectNamespace = symbolTable.getOrCreateNameSpace(objectNamespace, scope, SourceType.IMPORTED);
 					}
 				}
 			}
