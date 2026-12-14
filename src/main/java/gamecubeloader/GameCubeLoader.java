@@ -21,10 +21,12 @@ import gamecubeloader.common.Yaz0;
 import gamecubeloader.dol.DOLHeader;
 import gamecubeloader.dol.DOLProgramBuilder;
 import gamecubeloader.ramdump.RAMDumpProgramBuilder;
+import gamecubeloader.rso.ModuleHeader;
 import gamecubeloader.rel.RELHeader;
 import gamecubeloader.rel.RELProgramBuilder;
 import gamecubeloader.rso.RSOHeader;
 import gamecubeloader.rso.RSOProgramBuilder;
+import gamecubeloader.rso.SELProgramBuilder;
 import ghidra.app.util.Option;
 import ghidra.app.util.OptionUtils;
 import ghidra.app.util.bin.BinaryReader;
@@ -36,6 +38,7 @@ import ghidra.app.util.opinion.Loader;
 import ghidra.framework.model.DomainObject;
 import ghidra.program.model.lang.LanguageCompilerSpecPair;
 import ghidra.program.model.listing.Program;
+import ghidra.util.exception.CancelledException;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -44,13 +47,13 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * TODO: Provide class-level documentation that describes what this loader does.
+ * Probes GameCube and Wii binaries and dispatches to the appropriate program builder.
  */
 public class GameCubeLoader extends BinaryLoader {
 	public static final String BIN_NAME = "Nintendo GameCube/Wii Binary";
 
 	private enum BinaryType {
-		DOL, REL, RSO, APPLOADER, RAMDUMP, UNKNOWN
+		DOL, REL, RSO, SEL, APPLOADER, RAMDUMP, UNKNOWN
 	}
 
 	private static final int RAM_MEM1_SIZE = 0x01800000;
@@ -60,6 +63,7 @@ public class GameCubeLoader extends BinaryLoader {
 	private static final String ADD_RELOCATIONS_OPTION_NAME = "Add relocation info to Relocation Table view (WARNING: Slow when using symbol maps)";
 	private static final String SPECIFY_BINARY_MEM_ADDRESSES = "Manually specify the memory address of each module loaded";
 
+	private ModuleHeader moduleHeader;
 	private BinaryType binaryType = BinaryType.UNKNOWN;
 	private DOLHeader dolHeader;
 	private RELHeader relHeader;
@@ -73,6 +77,7 @@ public class GameCubeLoader extends BinaryLoader {
 			case REL -> BIN_NAME + " (Relocatable Module)";
 			case RSO -> BIN_NAME + " (RSO Module)";
 			case APPLOADER -> BIN_NAME + " (Apploader)";
+			case SEL -> BIN_NAME + " (SEL Exports)";
 			case RAMDUMP -> BIN_NAME + " (RAM Dump)";
 			default -> BIN_NAME;
 		};
@@ -82,8 +87,24 @@ public class GameCubeLoader extends BinaryLoader {
 	public Collection<LoadSpec> findSupportedLoadSpecs(ByteProvider provider) throws IOException {
 		List<LoadSpec> loadSpecs = new ArrayList<>();
 
+		binaryType = BinaryType.UNKNOWN;
+		moduleHeader = null;
+		if (provider.length() < ApploaderHeader.HEADER_SIZE) {
+			return loadSpecs;
+		}
+		BinaryReader probe = new BinaryReader(provider, false);
+		if (ModuleHeader.matches(probe)) {
+			try {
+				moduleHeader = new ModuleHeader(probe);
+			} catch (IOException invalid) {
+				return loadSpecs;
+			}
+		}
+
 		Yaz0 yaz0 = new Yaz0();
-		if (yaz0.IsValid(provider)) {
+		if (moduleHeader != null && moduleHeader.isSel()) {
+			binaryType = BinaryType.SEL;
+		} else if (yaz0.IsValid(provider)) {
 			provider = yaz0.Decompress(provider);
 			var reader = new BinaryReader(provider, false);
 			var header = new RELHeader(reader);
@@ -135,7 +156,7 @@ public class GameCubeLoader extends BinaryLoader {
 			}
 		}
 
-		if (binaryType != null) {
+		if (binaryType != BinaryType.UNKNOWN) {
 			loadSpecs.add(new LoadSpec(this, 0, new LanguageCompilerSpecPair("PowerPC:BE:32:Gekko_Broadway", "default"), true));
 		}
 
@@ -143,7 +164,7 @@ public class GameCubeLoader extends BinaryLoader {
 	}
 
 	@Override
-	protected void loadProgramInto(Program program, ImporterSettings settings) throws LoadException {
+	protected void loadProgramInto(Program program, ImporterSettings settings) throws LoadException, CancelledException {
 		boolean autoLoadMaps = OptionUtils.getBooleanOptionValue(AUTOLOAD_MAPS_OPTION_NAME, settings.options(), true);
 		boolean saveRelocations = OptionUtils.getBooleanOptionValue(ADD_RELOCATIONS_OPTION_NAME, settings.options(), false);
 		boolean createDefaultSections = OptionUtils.getBooleanOptionValue(ADD_RESERVED_AND_HARDWAREREGISTERS, settings.options(), true);
@@ -156,6 +177,7 @@ public class GameCubeLoader extends BinaryLoader {
 			case RSO -> RSOProgramBuilder.load(program, settings, rsoHeader);
 			case APPLOADER -> ApploaderProgramBuilder.load(program, settings, apploaderHeader, createDefaultSections);
 			case RAMDUMP -> RAMDumpProgramBuilder.load(program, settings, createDefaultSections);
+			case SEL -> SELProgramBuilder.load(program, settings);
 			case UNKNOWN -> throw new LoadException("Failed to load, unsupported binary type");
 		}
 	}
