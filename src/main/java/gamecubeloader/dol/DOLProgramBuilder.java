@@ -2,6 +2,8 @@ package gamecubeloader.dol;
 
 import docking.widgets.OptionDialog;
 import docking.widgets.filechooser.GhidraFileChooser;
+import gamecubeloader.GameCubeLoader;
+import ghidra.app.util.OptionUtils;
 import gamecubeloader.common.SymbolLoader;
 import gamecubeloader.common.SystemMemorySections;
 import ghidra.app.util.MemoryBlockUtils;
@@ -71,7 +73,8 @@ public final class DOLProgramBuilder {
 				32, dol.bssMemoryAddress);
 		}
 
-		if (mapLoadedResult != null && !mapLoadedResult.loaded) {
+		if (mapLoadedResult != null && !mapLoadedResult.loaded && !java.awt.GraphicsEnvironment.isHeadless() &&
+				!OptionUtils.getBooleanOptionValue(GameCubeLoader.LINK_RSO, settings.options(), false)) {
 			if (OptionDialog.showOptionNoCancelDialog(null, "Load Symbols?", "Would you like to load a symbol map for this DOL executable?", "Yes", "No", null) == 1) {
 				var fileChooser = new GhidraFileChooser(null);
 				fileChooser.setCurrentDirectory(provider.getFile().getParentFile());

@@ -1,207 +1,69 @@
 package gamecubeloader.rso;
 
-import java.io.IOException;
-import java.util.ArrayList;
-import java.util.Collection;
-import java.util.HashMap;
-import java.util.List;
-import java.util.stream.Stream;
-
 import ghidra.app.util.bin.BinaryReader;
-import ghidra.app.util.bin.ByteProvider;
 
-public class RSOModule implements AutoCloseable {
-    public static final class ExportSymbol {
-        public final long strOffset;
-        public final long value;
-        public final long section;
-        public final long hash;
+import java.io.IOException;
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
 
-        public final String name;
+import static gamecubeloader.rso.ModuleHeader.require;
 
-        public ExportSymbol(BinaryReader reader, long exportStrOffset) throws IOException {
-            strOffset = reader.readNextUnsignedInt();
-            value = reader.readNextUnsignedInt();
-            section = reader.readNextUnsignedInt();
-            hash = reader.readNextUnsignedInt();
+/** Decodes RSO records without retaining ownership of the loader's byte provider. */
+final class RSOModule extends ModuleExports {
+    record Relocation(long offset, int id, int type, long addend) {}
 
-            long pos = reader.getPointerIndex();
-            reader.setPointerIndex(exportStrOffset + strOffset);
-            name = reader.readNextAsciiString();
-            reader.setPointerIndex(pos);
+    final List<String> imports = new ArrayList<>();
+    final List<Relocation> internal;
+    final List<Relocation> external;
+
+    RSOModule(BinaryReader reader) throws IOException {
+        super(reader);
+        reader.setPointerIndex(header.imports.offset());
+        long nextName = 0;
+        for (long i = 0; i < header.imports.size(); i += 12) {
+            long offset = reader.readNextUnsignedInt();
+            require(offset == nextName, "Invalid RSO import name offset");
+            String name = symbol(reader, header.importNames, offset);
+            nextName += name.getBytes(StandardCharsets.UTF_8).length + 1L;
+            imports.add(name);
+            // Runtime address and first-relocation hint. The ID on each record is authoritative.
+            reader.readNextLong();
         }
+        internal = relocations(reader, header.internal, false);
+        external = relocations(reader, header.external, true);
     }
 
-    public static final class ImportSymbol {
-        public final long strOffset;
-        public final long value;
-        public final long relOffset;
-
-        public final String name;
-
-        public ImportSymbol(BinaryReader reader, long importStrOffset) throws IOException {
-            strOffset = reader.readNextUnsignedInt();
-            value = reader.readNextUnsignedInt();
-            relOffset = reader.readNextUnsignedInt();
-
-            long pos = reader.getPointerIndex();
-            reader.setPointerIndex(importStrOffset + strOffset);
-            name = reader.readNextAsciiString();
-            reader.setPointerIndex(pos);
-        }
-    }
-
-    public static final class Relocation {
-        public static final int SIZE = 4 * 3;
-
-        public final long offset;
-        public final long info;
-        public final long addend;
-
-
-        public Relocation(BinaryReader reader) throws IOException {
-            offset = reader.readNextUnsignedInt();
-            info = reader.readNextUnsignedInt();
-            addend = reader.readNextUnsignedInt();
-        }
-
-        public int getSectionIndex() {
-            return (int) ((info >> 8) & 0xFFFFFF);
-        }
-
-        public int getSymbolIndex() {
-            return getSectionIndex();
-        }
-
-        public short getRelocationType() {
-            return (short) (info & 0xFF);
-        }
-    }
-
-    private static final int IMP_TABLE_SIZE = 12;
-    private static final int EXP_TABLE_SIZE = 16;
-
-    private final ByteProvider provider;
-    private final BinaryReader reader;
-
-    private final List<Relocation> internalRelocations;
-    private final List<Relocation> externalRelocations;
-
-    private HashMap<Long, ArrayList<ExportSymbol>> exports;
-    private ArrayList<ImportSymbol> imports;
-
-    public final RSOHeader header;
-
-    public RSOModule(RSOHeader header, ByteProvider provider) throws IOException {
-        this.provider = provider;
-        this.header = header;
-        this.reader = new BinaryReader(provider, false);
-
-        this.internalRelocations = parseRelocations(this.header.internalRelOffset, this.header.internalRelSize);
-        this.externalRelocations = parseRelocations(this.header.externalRelOffset, this.header.externalRelSize);
-
-        parseExports();
-        parseImports();
-    }
-
-    public static long getHash(String symbolName) {
-        long hash = 0;
-        for (int i = 0; i < symbolName.length(); i++) {
-            long mod = (hash << 4) + symbolName.charAt(i);
-            long negate = mod & 0xF0000000;
-            if (negate != 0)
-                mod ^= negate >> 24;
-            hash = mod & ~negate;
-        }
-        return hash;
-    }
-
-    public int getNumExportSymbols() {
-        return (int)header.exportSymbolTableSize / EXP_TABLE_SIZE;
-    }
-
-    private List<Relocation> parseRelocations(long relocationTable, long relocationSize) throws IOException {
-        var relocations = new ArrayList<Relocation>();
-        var prevPos = reader.getPointerIndex();
-
-        reader.setPointerIndex(relocationTable);
-        var relocationCount = relocationSize / Relocation.SIZE;
-        for (var i = 0; i < relocationCount; ++i) {
-            relocations.add(new Relocation(reader));
-        }
-
-        reader.setPointerIndex(prevPos);
-        return relocations;
-    }
-
-    private void parseExports() throws IOException {
-        exports = new HashMap<>();
-
-        final int numExports = getNumExportSymbols();
-        var exportOffset = header.exportSymbolTableOffset;
-        reader.setPointerIndex(exportOffset);
-        for (var i = 0; i < numExports; ++i) {
-            var sym = new ExportSymbol(reader, header.exportSymbolNamesOffset);
-            var exportSymbols = exports.computeIfAbsent(sym.hash, k -> new ArrayList<>());
-            exportSymbols.add(sym);
-        }
-    }
-
-    private void parseImports() throws IOException {
-        imports = new ArrayList<>();
-        final int numImports = getNumImportSymbols();
-        reader.setPointerIndex(header.importSymbolTableOffset);
-        for (var i = 0; i < numImports; ++i) {
-            imports.add(new ImportSymbol(reader, header.importSymbolNamesOffset));
-        }
-    }
-
-    public ExportSymbol getExportSymbolFromName(final String name) {
-        var hash = getHash(name);
-
-        var exportSymbols = exports.getOrDefault(hash, null);
-        if (exportSymbols == null) {
-            return null;
-        }
-
-        for (var sym : exportSymbols) {
-            if (sym.name.equals(name)) {
-                return sym;
+    private List<Relocation> relocations(BinaryReader reader, ModuleHeader.Table table, boolean external)
+            throws IOException {
+        var result = new ArrayList<Relocation>();
+        reader.setPointerIndex(table.offset());
+        for (long i = 0; i < table.size(); i += 12) {
+            long offset = reader.readNextUnsignedInt();
+            int info = reader.readNextInt();
+            int id = info >>> 8;
+            int type = info & 0xff;
+            long addend = reader.readNextUnsignedInt();
+            if (type == 0) {
+                continue;
             }
+            if (external) {
+                require(id < imports.size(), "Invalid RSO import ID " + id);
+            } else {
+                require(id < header.sections.length && header.sections[id].size() > 0,
+                    "Invalid RSO target section " + id);
+            }
+            int width = RSORelocator.width(type);
+            boolean valid = false;
+            for (var section : header.sections) {
+                if (section.contains(offset, width)) {
+                    valid = true;
+                    break;
+                }
+            }
+            require(valid, "RSO relocation outside section at 0x" + Long.toHexString(offset));
+            result.add(new Relocation(offset, id, type, addend));
         }
-
-        return null;
-    }
-
-    public int getNumImportSymbols() {
-        return (int)header.importSymbolTableSize / IMP_TABLE_SIZE;
-    }
-
-    public BinaryReader getReader() {
-        return reader;
-    }
-
-    public ByteProvider getProvider() {
-        return provider;
-    }
-
-    public List<Relocation> getInternalRelocations() {
-        return internalRelocations;
-    }
-
-    public List<Relocation> getExternalRelocations() {
-        return externalRelocations;
-    }
-
-    public Stream<ExportSymbol> getExportSymbols() {
-        return exports.values().stream().flatMap(Collection::stream);
-    }
-    public List<ImportSymbol> getImportSymbols() {
-        return imports;
-    }
-
-    @Override
-    public void close() throws IOException {
-        provider.close();
+        return result;
     }
 }
