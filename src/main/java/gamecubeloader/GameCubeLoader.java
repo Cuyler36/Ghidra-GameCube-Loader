@@ -21,9 +21,9 @@ import gamecubeloader.common.Yaz0;
 import gamecubeloader.dol.DOLHeader;
 import gamecubeloader.dol.DOLProgramBuilder;
 import gamecubeloader.ramdump.RAMDumpProgramBuilder;
+import gamecubeloader.rso.ModuleHeader;
 import gamecubeloader.rel.RELHeader;
 import gamecubeloader.rel.RELProgramBuilder;
-import gamecubeloader.rso.RSOHeader;
 import gamecubeloader.rso.RSOProgramBuilder;
 import ghidra.app.util.Option;
 import ghidra.app.util.OptionUtils;
@@ -36,6 +36,7 @@ import ghidra.app.util.opinion.Loader;
 import ghidra.framework.model.DomainObject;
 import ghidra.program.model.lang.LanguageCompilerSpecPair;
 import ghidra.program.model.listing.Program;
+import ghidra.util.exception.CancelledException;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -44,7 +45,7 @@ import java.util.List;
 import java.util.Objects;
 
 /**
- * TODO: Provide class-level documentation that describes what this loader does.
+ * Probes GameCube and Wii binaries and dispatches to the appropriate program builder.
  */
 public class GameCubeLoader extends BinaryLoader {
 	public static final String BIN_NAME = "Nintendo GameCube/Wii Binary";
@@ -53,6 +54,7 @@ public class GameCubeLoader extends BinaryLoader {
 		DOL, REL, RSO, APPLOADER, RAMDUMP, UNKNOWN
 	}
 
+	public static final String LINK_RSO = "Link sibling RSO modules and SEL exports";
 	private static final int RAM_MEM1_SIZE = 0x01800000;
 
 	private static final String ADD_RESERVED_AND_HARDWAREREGISTERS = "Create OS global memory section & hardware register memory sections";
@@ -60,10 +62,10 @@ public class GameCubeLoader extends BinaryLoader {
 	private static final String ADD_RELOCATIONS_OPTION_NAME = "Add relocation info to Relocation Table view (WARNING: Slow when using symbol maps)";
 	private static final String SPECIFY_BINARY_MEM_ADDRESSES = "Manually specify the memory address of each module loaded";
 
+	private ModuleHeader moduleHeader;
 	private BinaryType binaryType = BinaryType.UNKNOWN;
 	private DOLHeader dolHeader;
 	private RELHeader relHeader;
-	private RSOHeader rsoHeader;
 	private ApploaderHeader apploaderHeader;
 
 	@Override
@@ -82,6 +84,20 @@ public class GameCubeLoader extends BinaryLoader {
 	public Collection<LoadSpec> findSupportedLoadSpecs(ByteProvider provider) throws IOException {
 		List<LoadSpec> loadSpecs = new ArrayList<>();
 
+		binaryType = BinaryType.UNKNOWN;
+		moduleHeader = null;
+		if (provider.length() < ApploaderHeader.HEADER_SIZE) {
+			return loadSpecs;
+		}
+		BinaryReader probe = new BinaryReader(provider, false);
+		if (ModuleHeader.matches(probe)) {
+			try {
+				moduleHeader = new ModuleHeader(probe);
+			} catch (IOException invalid) {
+				return loadSpecs;
+			}
+		}
+
 		Yaz0 yaz0 = new Yaz0();
 		if (yaz0.IsValid(provider)) {
 			provider = yaz0.Decompress(provider);
@@ -95,47 +111,25 @@ public class GameCubeLoader extends BinaryLoader {
 			// Attempt to determine the binary type based off of the info in it.
 			BinaryReader reader = new BinaryReader(provider, false);
 
-			/* Check for RAM dump. */
-			if (provider.length() == GameCubeLoader.RAM_MEM1_SIZE) {
-				/* Determine if GC or Wii */
-				long magic0 = reader.readUnsignedInt(0x18); /* 0x5D1C9EA3 for Wii. */
-				long magic1 = reader.readUnsignedInt(0x1C); /* 0xC2339F3D for GC. */
-				/* TODO: Are there better checks for this? */
-				if (magic0 == 0x5D1C9EA3L || magic1 == 0xC2339F3DL) {
-					binaryType = BinaryType.RAMDUMP;
+			if (moduleHeader != null) {
+				if (!moduleHeader.isSel()) {
+					binaryType = BinaryType.RSO;
 				}
-			} else {
-				/* Check for DOL executable. */
-				DOLHeader tempDolHeader = new DOLHeader(reader);
-				if (tempDolHeader.CheckHeaderIsValid()) {
-					binaryType = BinaryType.DOL;
-					dolHeader = tempDolHeader;
-				} else {
-					/* Check for REL module. */
-					RELHeader tempRelHeader = new RELHeader(reader);
-					if (tempRelHeader.IsValid(reader)) {
-						binaryType = BinaryType.REL;
-						relHeader = tempRelHeader;
-					} else {
-						/* Check for RSO module.*/
-						RSOHeader tempRsoHeader = new RSOHeader(reader);
-						if (tempRsoHeader.IsValid(reader)) {
-							binaryType = BinaryType.RSO;
-							rsoHeader = tempRsoHeader;
-						} else {
-							/* Check if it's an apploader. */
-							ApploaderHeader tempAppHeader = new ApploaderHeader(reader);
-							if (tempAppHeader.IsValid()) {
-								binaryType = BinaryType.APPLOADER;
-								apploaderHeader = tempAppHeader;
-							}
-						}
-					}
-				}
+			} else if (provider.length() == RAM_MEM1_SIZE &&
+					(reader.readUnsignedInt(0x18) == 0x5D1C9EA3L || reader.readUnsignedInt(0x1C) == 0xC2339F3DL)) {
+				binaryType = BinaryType.RAMDUMP;
+			} else if (provider.length() >= DOLHeader.SIZE && (dolHeader = new DOLHeader(reader)).CheckHeaderIsValid()) {
+				binaryType = BinaryType.DOL;
+			} else if (provider.length() >= 0x40 && reader.readUnsignedInt(12) > 0 &&
+					reader.readUnsignedInt(12) <= provider.length() / 8 &&
+					reader.readUnsignedInt(28) <= 3 && (relHeader = new RELHeader(reader)).IsValid(reader)) {
+				binaryType = BinaryType.REL;
+			} else if ((apploaderHeader = new ApploaderHeader(reader)).IsValid()) {
+				binaryType = BinaryType.APPLOADER;
 			}
 		}
 
-		if (binaryType != null) {
+		if (binaryType != BinaryType.UNKNOWN) {
 			loadSpecs.add(new LoadSpec(this, 0, new LanguageCompilerSpecPair("PowerPC:BE:32:Gekko_Broadway", "default"), true));
 		}
 
@@ -143,20 +137,49 @@ public class GameCubeLoader extends BinaryLoader {
 	}
 
 	@Override
-	protected void loadProgramInto(Program program, ImporterSettings settings) throws LoadException {
+	protected void loadProgramInto(Program program, ImporterSettings settings) throws LoadException, CancelledException {
 		boolean autoLoadMaps = OptionUtils.getBooleanOptionValue(AUTOLOAD_MAPS_OPTION_NAME, settings.options(), true);
-		boolean saveRelocations = OptionUtils.getBooleanOptionValue(ADD_RELOCATIONS_OPTION_NAME, settings.options(), false);
+		boolean linkRso = OptionUtils.getBooleanOptionValue(LINK_RSO, settings.options(), false);
+		boolean saveRelocations = OptionUtils.getBooleanOptionValue(ADD_RELOCATIONS_OPTION_NAME, settings.options(), moduleHeader != null);
 		boolean createDefaultSections = OptionUtils.getBooleanOptionValue(ADD_RESERVED_AND_HARDWAREREGISTERS, settings.options(), true);
 		boolean specifyFileMemAddresses = OptionUtils.getBooleanOptionValue(SPECIFY_BINARY_MEM_ADDRESSES, settings.options(), false);
 
+		if (linkRso && moduleHeader != null) {
+			RSOProgramBuilder.load(program, settings, null, true, saveRelocations);
+			// Without a matching executable, the SEL still needs its table view.
+			if (!moduleHeader.isSel() || program.getMemory().getBlock("MAIN_.text0") != null) {
+				return;
+			}
+		}
+
 		switch (Objects.requireNonNull(this.binaryType)) {
-			case DOL -> DOLProgramBuilder.load(program, settings, dolHeader, autoLoadMaps, createDefaultSections);
+			case DOL -> {
+				DOLProgramBuilder.load(program, settings, dolHeader, autoLoadMaps, createDefaultSections);
+				if (linkRso) {
+					RSOProgramBuilder.load(program, settings, dolHeader, true, saveRelocations);
+				}
+			}
 			case REL ->
 				RELProgramBuilder.load(program, settings, relHeader, autoLoadMaps, saveRelocations, createDefaultSections, specifyFileMemAddresses);
-			case RSO -> RSOProgramBuilder.load(program, settings, rsoHeader);
+			case RSO -> RSOProgramBuilder.load(program, settings, null, false, saveRelocations);
 			case APPLOADER -> ApploaderProgramBuilder.load(program, settings, apploaderHeader, createDefaultSections);
 			case RAMDUMP -> RAMDumpProgramBuilder.load(program, settings, createDefaultSections);
 			case UNKNOWN -> throw new LoadException("Failed to load, unsupported binary type");
+		}
+	}
+
+	/** Ghidra 12.2 moved the editor and command-line parser to the typed option class. */
+	@SuppressWarnings("removal")
+	private static Option booleanOption(String name, boolean value, String argument) {
+		try {
+			var type = Class.forName("ghidra.app.util.importer.options.BooleanOption").asSubclass(Option.class);
+			return type.getConstructor(String.class, boolean.class, String.class, String.class,
+				String.class, boolean.class, String.class)
+				.newInstance(name, value, argument, null, null, false, null);
+		} catch (ClassNotFoundException legacy) {
+			return new Option(name, value, Boolean.class, argument);
+		} catch (ReflectiveOperationException e) {
+			throw new IllegalStateException("Cannot create Ghidra option " + name, e);
 		}
 	}
 
@@ -166,10 +189,13 @@ public class GameCubeLoader extends BinaryLoader {
 		List<Option> list =
 			super.getDefaultOptions(provider, loadSpec, domainObject, isLoadIntoProgram, mirrorFsLayout);
 
-		list.add(new Option(AUTOLOAD_MAPS_OPTION_NAME, true, Boolean.class, Loader.COMMAND_LINE_ARG_PREFIX + "-autoloadMaps"));
-		list.add(new Option(ADD_RELOCATIONS_OPTION_NAME, false, Boolean.class, Loader.COMMAND_LINE_ARG_PREFIX + "-saveRelocations"));
-		list.add(new Option(ADD_RESERVED_AND_HARDWAREREGISTERS, true, Boolean.class, Loader.COMMAND_LINE_ARG_PREFIX + "-addSystemMemorySections"));
-		list.add(new Option(SPECIFY_BINARY_MEM_ADDRESSES, false, Boolean.class, Loader.COMMAND_LINE_ARG_PREFIX + "-specifyFileMemAddrs"));
+		list.add(booleanOption(AUTOLOAD_MAPS_OPTION_NAME, true, Loader.COMMAND_LINE_ARG_PREFIX + "-autoloadMaps"));
+		if (moduleHeader != null || binaryType == BinaryType.DOL) {
+			list.add(booleanOption(LINK_RSO, false, Loader.COMMAND_LINE_ARG_PREFIX + "-linkRso"));
+		}
+		list.add(booleanOption(ADD_RELOCATIONS_OPTION_NAME, moduleHeader != null, Loader.COMMAND_LINE_ARG_PREFIX + "-saveRelocations"));
+		list.add(booleanOption(ADD_RESERVED_AND_HARDWAREREGISTERS, true, Loader.COMMAND_LINE_ARG_PREFIX + "-addSystemMemorySections"));
+		list.add(booleanOption(SPECIFY_BINARY_MEM_ADDRESSES, false, Loader.COMMAND_LINE_ARG_PREFIX + "-specifyFileMemAddrs"));
 
 		return list;
 	}

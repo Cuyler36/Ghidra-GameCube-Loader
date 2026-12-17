@@ -1,0 +1,3 @@
+RSO v1 format and SEL conventions follow Luke Street's decomp-toolkit 1.9.1.
+https://github.com/encounter/decomp-toolkit/tree/3eb731496df4166bd26a0fe7979645f9262757ba
+The Java loader uses Ghidra memory, symbols, external functions and relocation records.
